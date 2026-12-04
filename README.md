@@ -89,6 +89,28 @@ neo4j:
 - `http://localhost:4242/health` - Health check endpoint
 - `http://localhost:4242/info` - Service information
 
+## Grafana Dashboard
+
+A ready-made dashboard for the exported metrics is in
+[`grafana/neo4j-pulse-dashboard.json`](grafana/neo4j-pulse-dashboard.json) (Grafana 10+).
+
+To import it, open **Dashboards → New → Import** in Grafana, upload the file and pick your
+Prometheus-compatible data source (Prometheus, VictoriaMetrics, Mimir, …) for the `DS_PROMETHEUS`
+input. The dashboard has a **Job** variable populated from the `job` label of
+`jvm_runtime_uptime_ms`, so one dashboard covers any number of scraped Neo4j Pulse instances.
+
+It shows:
+
+- **JVM Overview / Memory / Garbage Collection**: uptime, CPU, threads, loaded classes, heap and
+  non-heap usage, GC rate and time per collector
+- **Neo4j Database**: node, relationship, label and relationship-type counts (current and over
+  time), active queries
+- **Neo4j Transactions**: active and peak transactions, rolled-back transaction rate
+- **Neo4j Store**: total, node, string, array store and transaction log sizes
+
+The same JSON can be provisioned from a file or embedded in a grafana-operator `GrafanaDashboard`
+resource; map `DS_PROMETHEUS` to your data source there.
+
 ## Example Metrics
 
 ```prometheus
