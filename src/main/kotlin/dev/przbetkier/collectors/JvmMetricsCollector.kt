@@ -205,5 +205,6 @@ class JvmMetricsCollector : MetricCollector {
             .replace(":", "_")
             .replace(" ", "_")
             .lowercase()
+            .replace(Regex("[^a-z0-9_]"), "_")
     }
 }

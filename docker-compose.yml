@@ -1,0 +1,46 @@
+services:
+  neo4j-pulse:
+    image: neo4j-pulse:latest
+    depends_on:
+      - neo4j
+    ports:
+      - "2004:4242"
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USERNAME: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4j-pulse-dev}
+      NEO4J_DATABASE: neo4j
+
+  neo4j:
+    image: neo4j:5.26-community
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j-pulse-dev}
+      NEO4J_PLUGINS: '["apoc", "apoc-extended"]'
+    volumes:
+      - neo4j_data:/data
+
+  grafana:
+    image: grafana/grafana:latest
+    depends_on:
+      - prometheus
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+volumes:
+  neo4j_data:
+  grafana_data:
+  prometheus_data:
