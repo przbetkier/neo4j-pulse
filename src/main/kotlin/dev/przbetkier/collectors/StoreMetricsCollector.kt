@@ -39,13 +39,13 @@ class StoreMetricsCollector : MetricCollector {
                         metrics.add("neo4j_store_node_store_size_bytes ${value.asLong()}")
                     }
 
-                    "relationshipstoresize" -> {
+                    "relationshipstoresize", "relstoresize" -> {
                         metrics.add("# HELP neo4j_store_relationship_store_size_bytes Size of the relationship store file")
                         metrics.add("# TYPE neo4j_store_relationship_store_size_bytes gauge")
                         metrics.add("neo4j_store_relationship_store_size_bytes ${value.asLong()}")
                     }
 
-                    "propertystoresize" -> {
+                    "propertystoresize", "propstoresize" -> {
                         metrics.add("# HELP neo4j_store_property_store_size_bytes Size of the property store file")
                         metrics.add("# TYPE neo4j_store_property_store_size_bytes gauge")
                         metrics.add("neo4j_store_property_store_size_bytes ${value.asLong()}")

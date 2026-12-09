@@ -1,5 +1,6 @@
 package dev.przbetkier
 
+import io.ktor.http.ContentType
 import io.ktor.http.ContentType.Text
 import io.ktor.http.HttpStatusCode.Companion.InternalServerError
 import io.ktor.server.engine.embeddedServer
@@ -81,7 +82,10 @@ open class Neo4jPulseRunner {
                     get("/") {
                         try {
                             val metrics = collector.collectMetrics()
-                            call.respondText(metrics, Text.Plain)
+                            call.respondText(
+                                metrics,
+                                ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
+                            )
                         } catch (e: Exception) {
                             call.respondText(
                                 "Error collecting metrics: ${e.message}",

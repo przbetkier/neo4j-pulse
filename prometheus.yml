@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: neo4j-pulse
+    metrics_path: /
+    static_configs:
+      - targets: ["neo4j-pulse:4242"]
