@@ -2,10 +2,12 @@ package dev.przbetkier
 
 import io.ktor.http.ContentType
 import io.ktor.http.ContentType.Text
-import io.ktor.http.HttpStatusCode.Companion.InternalServerError
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.Application
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import org.slf4j.LoggerFactory
@@ -13,6 +15,7 @@ import org.yaml.snakeyaml.Yaml
 import java.io.File
 
 private val logger = LoggerFactory.getLogger(Neo4jConfig::class.java)
+private val PROMETHEUS_CONTENT_TYPE = ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
 
 data class Neo4jConfig(
     val uri: String,
@@ -65,6 +68,73 @@ fun loadConfig(): Neo4jConfig {
     )
 }
 
+internal fun Application.configureRoutes(collector: Neo4jMetricsCollector) {
+    val routeLogger = LoggerFactory.getLogger(Neo4jPulseRunner::class.java)
+
+    suspend fun RoutingContext.respondHealthCheck() {
+        val health = collector.checkHealth()
+        if (health.healthy) {
+            call.respondText("OK", Text.Plain, HttpStatusCode.OK)
+        } else {
+            call.respondText("UNHEALTHY: ${health.message}", Text.Plain, HttpStatusCode.ServiceUnavailable)
+        }
+    }
+
+    suspend fun RoutingContext.respondMetrics() {
+        try {
+            val metrics = collector.collectMetrics()
+            call.respondText(metrics, PROMETHEUS_CONTENT_TYPE)
+        } catch (e: Exception) {
+            routeLogger.error("Unexpected error collecting metrics: ${e.message}", e)
+            call.respondText(
+                "Error collecting metrics: ${e.message}",
+                Text.Plain,
+                HttpStatusCode.InternalServerError
+            )
+        }
+    }
+
+    routing {
+        get("/") {
+            respondMetrics()
+        }
+
+        get("/metrics") {
+            respondMetrics()
+        }
+
+        get("/info") {
+            call.respondText(
+                """
+                    Neo4j Community Edition Metrics Exporter
+
+                    Available endpoints:
+                    - GET /metrics - Prometheus format metrics (also available at GET /)
+                    - GET /health - Readiness health check (verifies Neo4j connectivity)
+                    - GET /health/live - Liveness probe
+                    - GET /health/ready - Readiness probe (verifies Neo4j connectivity)
+
+                    Configuration: config.yml or environment variables
+                    Port: 4242
+                """.trimIndent(),
+                Text.Plain
+            )
+        }
+
+        get("/health") {
+            respondHealthCheck()
+        }
+
+        get("/health/live") {
+            call.respondText("OK", Text.Plain, HttpStatusCode.OK)
+        }
+
+        get("/health/ready") {
+            respondHealthCheck()
+        }
+    }
+}
+
 open class Neo4jPulseRunner {
 
     companion object {
@@ -78,54 +148,21 @@ open class Neo4jPulseRunner {
             val collector = Neo4jMetricsCollector(config)
 
             val server = embeddedServer(Netty, port = 4242) {
-                routing {
-                    get("/") {
-                        try {
-                            val metrics = collector.collectMetrics()
-                            call.respondText(
-                                metrics,
-                                ContentType.parse("text/plain; version=0.0.4; charset=utf-8")
-                            )
-                        } catch (e: Exception) {
-                            call.respondText(
-                                "Error collecting metrics: ${e.message}",
-                                Text.Plain,
-                                InternalServerError
-                            )
-                        }
-                    }
-
-                    get("/info") {
-                        call.respondText(
-                            """
-                    Neo4j Community Edition Metrics Exporter
-                    
-                    Available endpoints:
-                    - GET / - Prometheus format metrics
-                    - GET /health - Health check
-                    
-                    Configuration: config.yml
-                    Port: 4242
-                """.trimIndent()
-                        )
-                    }
-
-                    get("/health") {
-                        call.respondText("OK")
-                    }
-                }
+                configureRoutes(collector)
             }
 
             Runtime.getRuntime().addShutdownHook(Thread {
                 logger.info("Shutting down...")
-                collector.close()
                 server.stop(1000, 2000)
+                collector.close()
             })
 
             logger.info("Server starting on port 4242")
-            logger.info("Metrics endpoint: http://localhost:4242/")
-            logger.info("Metrics endpoint: http://localhost:4242/info")
+            logger.info("Metrics endpoint: http://localhost:4242/metrics (alias: /)")
+            logger.info("Info endpoint: http://localhost:4242/info")
             logger.info("Health check: http://localhost:4242/health")
+            logger.info("Liveness probe: http://localhost:4242/health/live")
+            logger.info("Readiness probe: http://localhost:4242/health/ready")
 
             server.start(wait = true)
         }

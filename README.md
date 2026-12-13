@@ -85,31 +85,39 @@ neo4j:
 
 ## Endpoints
 
-- `http://localhost:4242/` - Prometheus metrics endpoint
-- `http://localhost:4242/health` - Health check endpoint
+- `http://localhost:4242/metrics` - Prometheus metrics endpoint (also available at `/` for backward compatibility; includes `neo4j_up`, `neo4j_scrape_duration_seconds`, and per-collector scrape metrics)
+- `http://localhost:4242/health` - Health check endpoint (verifies Neo4j connectivity; returns `200 OK` or `503 Service Unavailable`)
+- `http://localhost:4242/health/live` - Liveness probe (always returns `200 OK` while the exporter is running)
+- `http://localhost:4242/health/ready` - Readiness probe (verifies Neo4j connectivity)
 - `http://localhost:4242/info` - Service information
 
 ## Example Metrics
 
 ```prometheus
-# JVM Memory
-jvm_memory_heap_used_bytes 819429440
-jvm_memory_heap_committed_bytes 8589934592
-jvm_memory_heap_max_bytes 8589934592
+# JVM Memory & GC
+jvm_memory_bytes_used{area="heap"} 819429440
+jvm_memory_bytes_committed{area="heap"} 8589934592
+jvm_memory_bytes_max{area="heap"} 8589934592
+jvm_gc_collection_count_total{gc="G1 Young Generation"} 42
+jvm_gc_collection_seconds_total{gc="G1 Young Generation"} 1.235
 
 # Neo4j Database
-neo4j_nodes_total 1500000
-neo4j_relationships_total 3200000
-neo4j_transactions_active 5
-neo4j_active_queries_total 2
+neo4j_nodes_total{database="neo4j"} 1500000
+neo4j_nodes_by_label{database="neo4j",label="Person"} 500000
+neo4j_relationships_total{database="neo4j"} 3200000
+neo4j_transactions_active{database="neo4j"} 5
+neo4j_active_queries_total{database="neo4j"} 2
+neo4j_active_queries_by_status{database="neo4j",status="running"} 2
+neo4j_active_queries_max_elapsed_seconds{database="neo4j"} 0.042
 
 # Store Sizes
-neo4j_store_total_size_bytes 2147483648
-neo4j_store_node_store_size_bytes 524288000
+neo4j_store_total_size_bytes{database="neo4j"} 2147483648
+neo4j_store_node_store_size_bytes{database="neo4j"} 524288000
 
-# Transaction Rates
-neo4j_transactions_committed_write_total 125000
-neo4j_transactions_committed_read_total 480000
+# Transaction Totals
+neo4j_transactions_committed_total{database="neo4j"} 605000
+neo4j_transactions_opened_total{database="neo4j"} 605012
+neo4j_transactions_rolled_back_total{database="neo4j"} 12
 ```
 
 ## Use Cases

@@ -1,59 +1,85 @@
 package dev.przbetkier.collectors
 
+import dev.przbetkier.prometheus.MetricSample
+import dev.przbetkier.prometheus.MetricType
 import org.neo4j.driver.Record
 import org.neo4j.driver.Session
-import org.slf4j.LoggerFactory
+import org.neo4j.driver.TransactionConfig
 
 class TransactionMetricsCollector : MetricCollector {
 
-    private val logger = LoggerFactory.getLogger(TransactionMetricsCollector::class.java)
+    override val name: String = "transactions"
 
-    override fun collect(session: Session): List<String> {
-        val metrics = mutableListOf<String>()
-        try {
-            val txResult = session.run("CALL apoc.monitor.tx()")
-            if (txResult.hasNext()) {
-                val txRecord = txResult.single()
-                val txMetrics = convertTxMetricsToPrometheus(txRecord)
-                metrics.addAll(txMetrics)
-            }
-        } catch (e: Exception) {
-            logger.error("Error collecting transaction metrics (APOC may not be available): ${e.message}")
-        }
-        return metrics.toList()
+    override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
+        val txResult = session.run("CALL apoc.monitor.tx()", txConfig)
+        if (!txResult.hasNext()) return emptyList()
+        return convertTxMetricsToPrometheus(txResult.single())
     }
 
-    private fun convertTxMetricsToPrometheus(record: Record): List<String> {
-        val metrics = mutableListOf<String>()
+    internal fun convertTxMetricsToPrometheus(record: Record): List<MetricSample> {
+        val metrics = mutableListOf<MetricSample>()
 
-        try {
-            val keys = record.keys()
+        record.keys().forEach { key ->
+            val value = record.get(key)
+            if (value.isNull) return@forEach
 
-            keys.forEach { key ->
-                val value = record.get(key)
-                when (key) {
-                    "rolledBackTx" -> {
-                        metrics.add("# HELP neo4j_transactions_rolled_back_total Number of rolled back transactions")
-                        metrics.add("# TYPE neo4j_transactions_rolled_back_total counter")
-                        metrics.add("neo4j_transactions_rolled_back_total ${value.asLong()}")
-                    }
+            when (key.lowercase()) {
+                "rolledbacktx" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_rolled_back_total",
+                        MetricType.COUNTER,
+                        "Total number of rolled back transactions",
+                        value.asLong()
+                    )
+                )
 
-                    "currentOpenedTx" -> {
-                        metrics.add("# HELP neo4j_transactions_active Number of currently active transactions")
-                        metrics.add("# TYPE neo4j_transactions_active gauge")
-                        metrics.add("neo4j_transactions_active ${value.asLong()}")
-                    }
+                "currentopenedtx" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_active",
+                        MetricType.GAUGE,
+                        "Number of currently active transactions",
+                        value.asLong()
+                    )
+                )
 
-                    "peakTx" -> {
-                        metrics.add("# HELP neo4j_transactions_peak_active Peak number of concurrent active transactions")
-                        metrics.add("# TYPE neo4j_transactions_peak_active gauge")
-                        metrics.add("neo4j_transactions_peak_active ${value.asLong()}")
-                    }
-                }
+                "peaktx" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_peak_active",
+                        MetricType.GAUGE,
+                        "Peak number of concurrent active transactions",
+                        value.asLong()
+                    )
+                )
+
+                "totalopenedtx" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_opened_total",
+                        MetricType.COUNTER,
+                        "Total number of opened transactions",
+                        value.asLong()
+                    )
+                )
+
+                "totaltx" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_committed_total",
+                        MetricType.COUNTER,
+                        "Total number of committed transactions",
+                        value.asLong()
+                    )
+                )
+
+                "lasttxid" -> metrics.add(
+                    MetricSample(
+                        "neo4j_transactions_last_id",
+                        MetricType.GAUGE,
+                        "ID of the last committed transaction",
+                        value.asLong()
+                    )
+                )
             }
-        } catch (e: Exception) {
-            logger.error("Error processing transaction metrics: ${e.message}")
         }
+
         return metrics
     }
 }
