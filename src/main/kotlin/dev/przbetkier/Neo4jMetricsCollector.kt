@@ -1,5 +1,6 @@
 package dev.przbetkier
 
+import dev.przbetkier.collectors.ExporterTransactions
 import dev.przbetkier.collectors.JvmMetricsCollector
 import dev.przbetkier.collectors.MetaStatsMetricsCollector
 import dev.przbetkier.collectors.MetricCollector
@@ -12,12 +13,16 @@ import dev.przbetkier.prometheus.PrometheusFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.neo4j.driver.AuthTokens
 import org.neo4j.driver.Config
@@ -55,6 +60,46 @@ class Neo4jMetricsCollector(
     )
 
     private val logger = LoggerFactory.getLogger(Neo4jMetricsCollector::class.java)
+
+    // Neo4j can expose a transaction before its metadata is set. Give SHOW TRANSACTIONS
+    // an exclusive snapshot while allowing all other collectors to run in parallel.
+    private val collectorLock = CoroutineReadWriteLock()
+
+    private class CoroutineReadWriteLock {
+        private val turnstile = Mutex()
+        private val roomEmpty = Mutex()
+        private val counterMutex = Mutex()
+        private var activeReaders = 0
+
+        suspend fun <T> withReadLock(block: suspend () -> T): T {
+            turnstile.withLock {}
+            counterMutex.withLock {
+                if (activeReaders == 0) {
+                    roomEmpty.lock()
+                }
+                activeReaders++
+            }
+            return try {
+                block()
+            } finally {
+                withContext(NonCancellable) {
+                    counterMutex.withLock {
+                        activeReaders--
+                        if (activeReaders == 0) {
+                            roomEmpty.unlock()
+                        }
+                    }
+                }
+            }
+        }
+
+        suspend fun <T> withWriteLock(block: suspend () -> T): T =
+            turnstile.withLock {
+                roomEmpty.withLock {
+                    block()
+                }
+            }
+    }
 
     private data class CollectorResult(
         val name: String,
@@ -117,13 +162,30 @@ class Neo4jMetricsCollector(
 
         val txConfig = TransactionConfig.builder()
             .withTimeout(queryTimeout)
+            .withMetadata(ExporterTransactions.metadata)
             .build()
 
-        val collectorResults = coroutineScope {
-            collectors.map { collector ->
-                async { collectSingle(collector, txConfig) }
-            }.awaitAll()
+        val (exclusive, shared) = collectors.withIndex().partition { it.value.requiresExclusiveAccess }
+
+        val exclusiveResults = exclusive.map { (index, collector) ->
+            index to collectorLock.withWriteLock { collectSingle(collector, txConfig) }
         }
+
+        val sharedResults = if (shared.isEmpty()) {
+            emptyList()
+        } else {
+            collectorLock.withReadLock {
+                coroutineScope {
+                    shared.map { (index, collector) ->
+                        async { index to collectSingle(collector, txConfig) }
+                    }.awaitAll()
+                }
+            }
+        }
+
+        val collectorResults = (exclusiveResults + sharedResults)
+            .sortedBy { it.first }
+            .map { it.second }
 
         val allFailedWithConnectionError =
             collectorResults.isNotEmpty() && collectorResults.all { !it.success && it.connectionError }

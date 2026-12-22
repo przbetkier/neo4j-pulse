@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class CollectorsTest {
 
@@ -176,7 +177,7 @@ class CollectorsTest {
             ),
             fakeRecord(
                 mapOf(
-                    "status" to Values.value("Blocked"),
+                    "status" to Values.value("Blocked by: [neo4j-transaction-13]"),
                     "elapsedTime" to Values.isoDuration(0, 0, 4, 250_000_000)
                 )
             ),
@@ -194,6 +195,31 @@ class CollectorsTest {
         assertContains(output, """neo4j_active_queries_by_status{status="running"} 2""")
         assertContains(output, """neo4j_active_queries_by_status{status="blocked"} 1""")
         assertContains(output, "neo4j_active_queries_max_elapsed_seconds 4.25")
+    }
+
+    @Test
+    fun `QueriesMetricsCollector ignores other databases and the exporter's own transactions`() {
+        fun transaction(database: Value, metaData: Value) = fakeRecord(
+            mapOf("database" to database, "metaData" to metaData)
+        )
+        val clientTransaction = transaction(Values.value("neo4j"), Values.value(mapOf("app" to "cypher-shell")))
+        val untaggedTransaction = transaction(Values.value("neo4j"), Values.value(emptyMap<String, Any>()))
+        val nullMetadataTransaction = transaction(Values.value("neo4j"), Values.NULL)
+        val records = listOf(
+            clientTransaction,
+            untaggedTransaction,
+            nullMetadataTransaction,
+            transaction(Values.value("neo4j"), Values.value(ExporterTransactions.metadata)),
+            transaction(Values.value("system"), Values.value(emptyMap<String, Any>())),
+            transaction(Values.NULL, Values.value(emptyMap<String, Any>()))
+        )
+
+        val selected = QueriesMetricsCollector().selectMonitoredTransactions(records, "neo4j")
+
+        assertEquals(3, selected.size)
+        assertTrue(selected[0] === clientTransaction)
+        assertTrue(selected[1] === untaggedTransaction)
+        assertTrue(selected[2] === nullMetadataTransaction)
     }
 
     @Test

@@ -27,7 +27,7 @@ Neo4j Community Edition lacks built-in metrics export capabilities (available on
 ### Neo4j Database Metrics (via APOC & DBMS procedures)
 - **Store Statistics**: Node store, relationship store, property store sizes
 - **Transaction Activity**: Active, committed (read/write), and rolled-back transactions
-- **Query Activity**: Count of currently running queries
+- **Query Activity**: Open transactions by status and the age of the oldest transaction
 - **Database Size**: Total node count, relationship count, labels, relationship types
 
 ## How It Works
@@ -37,7 +37,7 @@ The exporter connects to your Neo4j database and executes several Cypher queries
 1. **`CALL dbms.queryJmx("java.lang:*")`** - Retrieves JVM metrics from the JMX interface
 2. **`CALL apoc.monitor.store()`** - Gets store file sizes
 3. **`CALL apoc.monitor.tx()`** - Collects transaction statistics
-4. **`CALL dbms.listQueries()`** - Counts active queries
+4. **`SHOW TRANSACTIONS`** - The `neo4j_active_queries_*` metrics count open transactions in the monitored database, including those between statements. The exporter's own transactions are excluded.
 5. **`CALL apoc.meta.stats()`** - Retrieves database cardinality statistics
 
 These metrics are parsed, transformed into Prometheus format, and exposed on port 4242 at the `/` endpoint for Prometheus to scrape.
@@ -56,6 +56,14 @@ TBD
 ```bash
 ./gradlew build
 ./gradlew run
+```
+
+### Running Tests
+
+```bash
+./gradlew test                                        # unit tests
+./gradlew integrationTestNeo4j5_26                    # against a real Neo4j 5.26 (requires Docker)
+./gradlew integrationTest --configuration-cache       # all supported Neo4j versions, in parallel
 ```
 
 ## Configuration
@@ -79,7 +87,9 @@ neo4j:
 
 ## Prerequisites
 
-- **Neo4j Community Edition 4.4 or 5.x** with APOC plugin installed for wider metric coverage
+- **Neo4j Community Edition 4.4 or 5.x** with APOC installed for wider metric coverage:
+  - 4.4: `apoc`
+  - 5.x: `apoc` and `apoc-extended` (store and transaction metrics use `apoc.monitor.*`, which is not part of APOC Core)
 - **Java 23 or higher** (for building/running)
 - **Docker** (optional, for containerized deployment)
 
@@ -137,4 +147,4 @@ Contributions are welcome! Please feel free to submit issues or pull requests.
 
 ---
 
-**Note**: This exporter requires the APOC plugin to be installed and enabled in your Neo4j instance for full functionality. JVM metrics are available without APOC, but Neo4j-specific metrics (store, transactions) require APOC procedures.
+**Note**: This exporter requires the APOC plugin (on Neo4j 5.x also APOC Extended) to be installed and enabled in your Neo4j instance for full functionality. JVM metrics are available without APOC, but Neo4j-specific metrics (store, transactions) require APOC procedures.
