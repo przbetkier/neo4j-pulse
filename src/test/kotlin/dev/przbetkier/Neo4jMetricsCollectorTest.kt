@@ -1,9 +1,12 @@
 package dev.przbetkier
 
+import dev.przbetkier.collectors.ExporterTransactions
 import dev.przbetkier.collectors.MetricCollector
 import dev.przbetkier.prometheus.MetricSample
 import dev.przbetkier.prometheus.MetricType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.neo4j.driver.Driver
 import org.neo4j.driver.Session
@@ -15,6 +18,7 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -213,16 +217,16 @@ class Neo4jMetricsCollectorTest {
     }
 
     @Test
-    fun `collectMetrics runs collectors concurrently and passes transaction timeout`() = runBlocking {
+    fun `collectMetrics runs collectors concurrently and passes transaction timeout and metadata`() = runBlocking {
         val driver = fakeDriver()
         val bothStarted = CountDownLatch(2)
-        val observedTimeout = AtomicReference<Duration>()
         val expectedTimeout = Duration.ofSeconds(3)
 
         fun concurrentCollector(collectorName: String) = object : MetricCollector {
             override val name: String = collectorName
             override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
-                observedTimeout.set(txConfig.timeout())
+                assertEquals(expectedTimeout, txConfig.timeout())
+                assertEquals(ExporterTransactions.metadata, txConfig.metadata().mapValues { it.value.asObject() })
                 bothStarted.countDown()
                 val reached = bothStarted.await(1, TimeUnit.SECONDS)
                 assertTrue(reached, "Expected collectors to execute in parallel on Dispatchers.IO")
@@ -238,11 +242,153 @@ class Neo4jMetricsCollectorTest {
 
         val output = collector.collectMetrics()
 
-        assertEquals(expectedTimeout, observedTimeout.get())
         assertContains(output, """neo4j_test_first{database="neo4j"} 1""")
         assertContains(output, """neo4j_test_second{database="neo4j"} 1""")
         assertContains(output, """neo4j_collector_scrape_success{collector="first",database="neo4j"} 1""")
         assertContains(output, """neo4j_collector_scrape_success{collector="second",database="neo4j"} 1""")
+    }
+
+    @Test
+    fun `an exclusive collector never overlaps another collector`() = runBlocking {
+        val first = AtomicBoolean(true)
+        val secondStarted = CountDownLatch(1)
+
+        fun collector(exclusive: Boolean) = object : MetricCollector {
+            override val name = if (exclusive) "queries" else "store"
+            override val requiresExclusiveAccess = exclusive
+
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
+                if (first.getAndSet(false)) {
+                    assertFalse(secondStarted.await(150, TimeUnit.MILLISECONDS), "Collectors overlapped")
+                } else {
+                    secondStarted.countDown()
+                }
+                return emptyList()
+            }
+        }
+
+        val exporter = Neo4jMetricsCollector(fakeDriver(), collectors = listOf(collector(false), collector(true)))
+        val output = exporter.collectMetrics()
+
+        assertEquals(0L, secondStarted.count)
+        assertContains(output, """neo4j_collector_scrape_success{collector="queries",database="neo4j"} 1""")
+        assertContains(output, """neo4j_collector_scrape_success{collector="store",database="neo4j"} 1""")
+    }
+
+    @Test
+    fun `exclusive collector does not overlap collectors from a concurrent scrape`() = runBlocking {
+        val activeTotal = AtomicInteger(0)
+        val activeExclusive = AtomicInteger(0)
+        val overlapDetected = AtomicBoolean(false)
+
+        fun trackingCollector(collectorName: String, exclusive: Boolean) = object : MetricCollector {
+            override val name = collectorName
+            override val requiresExclusiveAccess = exclusive
+
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
+                val total = activeTotal.incrementAndGet()
+                val excl = if (exclusive) activeExclusive.incrementAndGet() else activeExclusive.get()
+                try {
+                    if (exclusive && (total != 1 || excl != 1)) {
+                        overlapDetected.set(true)
+                    }
+                    if (!exclusive && excl != 0) {
+                        overlapDetected.set(true)
+                    }
+                    Thread.sleep(40)
+                    if (exclusive && (activeTotal.get() != 1 || activeExclusive.get() != 1)) {
+                        overlapDetected.set(true)
+                    }
+                    if (!exclusive && activeExclusive.get() != 0) {
+                        overlapDetected.set(true)
+                    }
+                    return emptyList()
+                } finally {
+                    if (exclusive) activeExclusive.decrementAndGet()
+                    activeTotal.decrementAndGet()
+                }
+            }
+        }
+
+        val exporter = Neo4jMetricsCollector(
+            fakeDriver(),
+            collectors = listOf(trackingCollector("store", false), trackingCollector("queries", true))
+        )
+
+        repeat(3) {
+            val outputs = List(2) { async { exporter.collectMetrics() } }.awaitAll()
+            outputs.forEach { output ->
+                assertContains(output, """neo4j_collector_scrape_success{collector="queries",database="neo4j"} 1""")
+                assertContains(output, """neo4j_collector_scrape_success{collector="store",database="neo4j"} 1""")
+            }
+        }
+
+        assertFalse(overlapDetected.get(), "Exclusive collector overlapped with another collector during concurrent scrapes")
+    }
+
+    @Test
+    fun `slow shared collector does not cause exclusive collector or healthy collectors to time out`() = runBlocking {
+        val slowCollector = object : MetricCollector {
+            override val name = "slow"
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
+                Thread.sleep(2_000)
+                return emptyList()
+            }
+        }
+        val fastCollector = object : MetricCollector {
+            override val name = "fast"
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> = emptyList()
+        }
+        val exclusiveCollector = object : MetricCollector {
+            override val name = "queries"
+            override val requiresExclusiveAccess = true
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> = emptyList()
+        }
+
+        val exporter = Neo4jMetricsCollector(
+            fakeDriver(),
+            collectors = listOf(slowCollector, fastCollector, exclusiveCollector),
+            queryTimeout = Duration.ofMillis(150)
+        )
+
+        val output = exporter.collectMetrics()
+
+        assertContains(output, """neo4j_collector_scrape_success{collector="queries",database="neo4j"} 1""")
+        assertContains(output, """neo4j_collector_scrape_success{collector="fast",database="neo4j"} 1""")
+        assertContains(output, """neo4j_collector_scrape_success{collector="slow",database="neo4j"} 0""")
+
+        val queriesDurationLine = output.lines().single {
+            it.startsWith("""neo4j_collector_scrape_duration_seconds{collector="queries",database="neo4j"} """)
+        }
+        val queriesDuration = queriesDurationLine.substringAfterLast(' ').toDouble()
+        assertTrue(queriesDuration < 0.1, "Expected queries duration < 0.1s, got ${queriesDuration}s")
+    }
+
+    @Test
+    fun `slow exclusive collector does not cause shared collectors to time out`() = runBlocking {
+        val slowExclusiveCollector = object : MetricCollector {
+            override val name = "queries"
+            override val requiresExclusiveAccess = true
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
+                Thread.sleep(2_000)
+                return emptyList()
+            }
+        }
+        val fastSharedCollector = object : MetricCollector {
+            override val name = "store"
+            override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> = emptyList()
+        }
+
+        val exporter = Neo4jMetricsCollector(
+            fakeDriver(),
+            collectors = listOf(slowExclusiveCollector, fastSharedCollector),
+            queryTimeout = Duration.ofMillis(150)
+        )
+
+        val output = exporter.collectMetrics()
+
+        assertContains(output, """neo4j_collector_scrape_success{collector="queries",database="neo4j"} 0""")
+        assertContains(output, """neo4j_collector_scrape_success{collector="store",database="neo4j"} 1""")
     }
 
     @Test

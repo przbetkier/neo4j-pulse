@@ -199,23 +199,27 @@ class CollectorsTest {
 
     @Test
     fun `QueriesMetricsCollector ignores other databases and the exporter's own transactions`() {
-        fun transaction(database: String, metaData: Map<String, Any>) = fakeRecord(
-            mapOf("database" to Values.value(database), "metaData" to Values.value(metaData))
+        fun transaction(database: Value, metaData: Value) = fakeRecord(
+            mapOf("database" to database, "metaData" to metaData)
         )
-        val clientTransaction = transaction("neo4j", mapOf("app" to "cypher-shell"))
-        val untaggedTransaction = transaction("neo4j", emptyMap())
+        val clientTransaction = transaction(Values.value("neo4j"), Values.value(mapOf("app" to "cypher-shell")))
+        val untaggedTransaction = transaction(Values.value("neo4j"), Values.value(emptyMap<String, Any>()))
+        val nullMetadataTransaction = transaction(Values.value("neo4j"), Values.NULL)
         val records = listOf(
             clientTransaction,
             untaggedTransaction,
-            transaction("neo4j", ExporterTransactions.metadata),
-            transaction("system", emptyMap())
+            nullMetadataTransaction,
+            transaction(Values.value("neo4j"), Values.value(ExporterTransactions.metadata)),
+            transaction(Values.value("system"), Values.value(emptyMap<String, Any>())),
+            transaction(Values.NULL, Values.value(emptyMap<String, Any>()))
         )
 
         val selected = QueriesMetricsCollector().selectMonitoredTransactions(records, "neo4j")
 
-        assertEquals(2, selected.size)
+        assertEquals(3, selected.size)
         assertTrue(selected[0] === clientTransaction)
         assertTrue(selected[1] === untaggedTransaction)
+        assertTrue(selected[2] === nullMetadataTransaction)
     }
 
     @Test

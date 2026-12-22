@@ -11,6 +11,10 @@ interface MetricCollector {
     val databaseScoped: Boolean
         get() = true
 
+    /** Run without other collector transactions, including those from concurrent scrapes. */
+    val requiresExclusiveAccess: Boolean
+        get() = false
+
     fun collect(
         session: Session,
         txConfig: TransactionConfig = TransactionConfig.empty()

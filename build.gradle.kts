@@ -28,8 +28,11 @@ dependencies {
 
     testImplementation(kotlin("test"))
 
+    "integrationTestImplementation"(platform(libs.junit.bom))
     "integrationTestImplementation"(kotlin("test-junit5"))
+    "integrationTestImplementation"(libs.junit.jupiter.api)
     "integrationTestImplementation"(libs.testcontainers.neo4j)
+    "integrationTestImplementation"(libs.testcontainers.junit.jupiter)
     "integrationTestRuntimeOnly"(libs.junit.jupiter.engine)
     "integrationTestRuntimeOnly"(libs.junit.platform.launcher)
 }
@@ -51,8 +54,8 @@ kotlin {
 // One task per supported Neo4j version, e.g. integrationTestNeo4j5_26
 // apoc.monitor.* is part of the regular APOC plugin in 4.4, but moved to APOC Extended in 5.x
 val neo4jIntegrationTests = mapOf(
-    "4.4" to """["apoc"]""",
-    "5.26" to """["apoc", "apoc-extended"]"""
+    "4.4" to listOf("apoc"),
+    "5.26" to listOf("apoc", "apoc-extended")
 ).map { (neo4jVersion, neo4jPlugins) ->
     tasks.register<Test>("integrationTestNeo4j${neo4jVersion.replace('.', '_')}") {
         group = "verification"
@@ -61,12 +64,16 @@ val neo4jIntegrationTests = mapOf(
         classpath = integrationTest.runtimeClasspath
         useJUnitPlatform()
         systemProperty("neo4j.image", "neo4j:$neo4jVersion-community")
-        systemProperty("neo4j.plugins", neo4jPlugins)
+        systemProperty("neo4j.plugins", neo4jPlugins.joinToString(","))
         testLogging {
             events("passed", "failed", "skipped")
             exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
         }
     }
+}
+
+tasks.check {
+    dependsOn(tasks.named(integrationTest.classesTaskName))
 }
 
 tasks.register("integrationTest") {

@@ -10,26 +10,26 @@ import java.util.Locale
 class QueriesMetricsCollector : MetricCollector {
 
     override val name: String = "queries"
+    override val requiresExclusiveAccess: Boolean = true
 
     override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
         val queriesResult = session.run(
-            "SHOW TRANSACTIONS YIELD database, status, elapsedTime, metaData " +
-                "RETURN database, status, elapsedTime, metaData",
+            "SHOW TRANSACTIONS YIELD database, status, elapsedTime, metaData",
             txConfig
         )
         val records = queriesResult.list()
         // Resolved by the server, so it matches the `database` column regardless of configured name casing
-        val currentDatabase = queriesResult.consume().database().name()
+        val currentDatabase: String? = queriesResult.consume().database().name()
         return convertQueriesMetricsToPrometheus(selectMonitoredTransactions(records, currentDatabase))
     }
 
     /**
-     * SHOW TRANSACTIONS covers the whole instance, including the exporter's own collectors running in parallel.
+     * SHOW TRANSACTIONS covers the whole instance, including the transaction running SHOW itself.
      * Keeps only other clients' transactions in the monitored database.
      */
-    internal fun selectMonitoredTransactions(records: List<Record>, currentDatabase: String): List<Record> =
+    internal fun selectMonitoredTransactions(records: List<Record>, currentDatabase: String?): List<Record> =
         records.filter { record ->
-            record.get("database").asString() == currentDatabase &&
+            (currentDatabase == null || record.get("database").asString(null) == currentDatabase) &&
                 !ExporterTransactions.isOwn(record.get("metaData"))
         }
 
@@ -40,7 +40,7 @@ class QueriesMetricsCollector : MetricCollector {
             MetricSample(
                 name = "neo4j_active_queries_total",
                 type = MetricType.GAUGE,
-                help = "Number of currently active queries/transactions",
+                help = "Number of open transactions excluding the exporter",
                 value = records.size
             )
         )
@@ -77,7 +77,7 @@ class QueriesMetricsCollector : MetricCollector {
                 MetricSample(
                     name = "neo4j_active_queries_by_status",
                     type = MetricType.GAUGE,
-                    help = "Number of currently active queries/transactions grouped by status",
+                    help = "Number of open transactions by status excluding the exporter",
                     value = count,
                     labels = mapOf("status" to status)
                 )
@@ -88,7 +88,7 @@ class QueriesMetricsCollector : MetricCollector {
             MetricSample(
                 name = "neo4j_active_queries_max_elapsed_seconds",
                 type = MetricType.GAUGE,
-                help = "Elapsed time in seconds of the longest currently active query/transaction",
+                help = "Age in seconds of the oldest open transaction excluding the exporter",
                 value = maxElapsedSeconds
             )
         )

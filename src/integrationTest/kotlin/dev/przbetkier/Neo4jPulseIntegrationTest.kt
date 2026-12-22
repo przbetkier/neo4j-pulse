@@ -12,8 +12,9 @@ import org.neo4j.driver.AuthTokens
 import org.neo4j.driver.Driver
 import org.neo4j.driver.GraphDatabase
 import org.neo4j.driver.SessionConfig
+import org.testcontainers.junit.jupiter.Container
+import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.neo4j.Neo4jContainer
-import org.testcontainers.utility.DockerImageName
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -32,13 +33,9 @@ import kotlin.test.assertTrue
  * The Neo4j image and its plugins come from the `neo4j.image` and `neo4j.plugins` system properties, set by the
  * Gradle tasks. The defaults allow running the class directly from an IDE.
  */
+@Testcontainers
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class Neo4jPulseIntegrationTest {
-
-    private val neo4j = Neo4jContainer(DockerImageName.parse(System.getProperty("neo4j.image", "neo4j:5.26-community")))
-        .withAdminPassword(PASSWORD)
-        .withEnv("NEO4J_PLUGINS", System.getProperty("neo4j.plugins", """["apoc", "apoc-extended"]"""))
-        .withStartupTimeout(Duration.ofMinutes(2))
 
     private val httpClient = HttpClient.newHttpClient()
 
@@ -49,7 +46,6 @@ class Neo4jPulseIntegrationTest {
 
     @BeforeAll
     fun start() {
-        neo4j.start()
         driver = GraphDatabase.driver(neo4j.boltUrl, AuthTokens.basic("neo4j", PASSWORD))
         collector = Neo4jMetricsCollector(Neo4jConfig(neo4j.boltUrl, "neo4j", PASSWORD))
         server = embeddedServer(Netty, port = 0) { configureRoutes(collector) }.start(wait = false)
@@ -58,10 +54,9 @@ class Neo4jPulseIntegrationTest {
 
     @AfterAll
     fun stop() {
-        if (::server.isInitialized) server.stop(0, 0)
-        if (::collector.isInitialized) collector.close()
-        if (::driver.isInitialized) driver.close()
-        neo4j.stop()
+        if (::server.isInitialized) runCatching { server.stop(0, 0) }
+        if (::collector.isInitialized) runCatching { collector.close() }
+        if (::driver.isInitialized) runCatching { driver.close() }
     }
 
     @BeforeEach
@@ -128,10 +123,14 @@ class Neo4jPulseIntegrationTest {
 
     @Test
     fun `active queries do not include the exporter's own transactions`() {
-        // Collectors run in parallel, so repeat the scrape to give their transactions a chance to overlap
-        val counts = (1..10).map { scrape().value("neo4j_active_queries_total", "database" to "neo4j") }
-
-        assertEquals(List(10) { 0.0 }, counts)
+        // Two Prometheus clients can scrape the same exporter at the same time.
+        repeat(5) {
+            val scrapes = List(2) { CompletableFuture.supplyAsync { scrape() } }
+                .map { it.get(15, TimeUnit.SECONDS) }
+            scrapes.forEach { metrics ->
+                assertEquals(0.0, metrics.value("neo4j_active_queries_total", "database" to "neo4j"))
+            }
+        }
     }
 
     @Test
@@ -143,7 +142,7 @@ class Neo4jPulseIntegrationTest {
                     session.beginTransaction().use { tx ->
                         tx.run("RETURN 1").consume()
 
-                        val visible = execute("SHOW TRANSACTIONS YIELD database RETURN database")
+                        val visible = execute("SHOW TRANSACTIONS YIELD database")
                         assertTrue("system" in visible, "Precondition: system transaction should be visible, got $visible")
 
                         val metrics = scrape()
@@ -161,23 +160,34 @@ class Neo4jPulseIntegrationTest {
         execute("CREATE (:Lock {value: 0})")
 
         driver.session(SessionConfig.forDatabase("neo4j")).use { session ->
-            val holder = session.beginTransaction()
-            val waiter: CompletableFuture<*>
+            var waiter: CompletableFuture<*>? = null
+            var testFailure: Throwable? = null
             try {
-                holder.run("MATCH (n:Lock) SET n.value = 1").consume()
-                waiter = CompletableFuture.runAsync { execute("MATCH (n:Lock) SET n.value = 2") }
-                awaitBlockedTransaction()
+                session.beginTransaction().use { holder ->
+                    holder.run("MATCH (n:Lock) SET n.value = 1").consume()
+                    waiter = CompletableFuture.runAsync { execute("MATCH (n:Lock) SET n.value = 2") }
+                    awaitBlockedTransaction(waiter)
 
-                val statuses = scrape()
-                    .filter { it.name == "neo4j_active_queries_by_status" }
-                    .associate { it.labels["status"] to it.value }
+                    val statuses = scrape()
+                        .filter { it.name == "neo4j_active_queries_by_status" }
+                        .associate { it.labels["status"] to it.value }
 
-                // The raw status is e.g. "Blocked by: [neo4j-transaction-13]", which would create a new series every time
-                assertEquals(mapOf<String?, Double>("running" to 1.0, "blocked" to 1.0), statuses)
+                    // The raw status is e.g. "Blocked by: [neo4j-transaction-13]", which would create a new series every time
+                    assertEquals(mapOf<String?, Double>("running" to 1.0, "blocked" to 1.0), statuses)
+                }
+            } catch (t: Throwable) {
+                testFailure = t
+                throw t
             } finally {
-                holder.rollback()
+                // `holder` is already rolled back and closed by `.use`, so `waiter` is unblocked
+                waiter?.let { future ->
+                    try {
+                        future.get(10, TimeUnit.SECONDS)
+                    } catch (e: Throwable) {
+                        if (testFailure != null) testFailure.addSuppressed(e) else throw e
+                    }
+                }
             }
-            waiter.get(10, TimeUnit.SECONDS)
         }
     }
 
@@ -186,8 +196,16 @@ class Neo4jPulseIntegrationTest {
         val response = get("/metrics")
 
         assertEquals("text/plain; version=0.0.4; charset=utf-8", response.headers().firstValue("Content-Type").get())
-        val invalid = response.body().lines().filterNot { it.isBlank() || it.startsWith("#") || SAMPLE.matches(it) }
+        val lines = response.body().lines()
+        val invalid = lines.filterNot { it.isBlank() || it.startsWith("#") || SAMPLE.matches(it) }
         assertEquals(emptyList(), invalid)
+
+        val typeLines = lines.filter { it.startsWith("# TYPE ") }
+        assertTrue(typeLines.isNotEmpty(), "Expected at least one # TYPE header")
+        val invalidTypes = typeLines.filterNot { TYPE_HEADER.matches(it) }
+        assertEquals(emptyList(), invalidTypes)
+        val typeNames = typeLines.map { TYPE_HEADER.matchEntire(it)!!.groupValues[1] }
+        assertEquals(typeNames.toSet().size, typeNames.size, "Duplicate # TYPE headers")
 
         val series = parse(response.body()).map { it.name to it.labels }
         assertEquals(series.toSet().size, series.size, "Duplicate series")
@@ -198,10 +216,14 @@ class Neo4jPulseIntegrationTest {
         assertEquals(200, get("/health/ready").statusCode())
     }
 
-    private fun awaitBlockedTransaction() {
+    private fun awaitBlockedTransaction(waiter: CompletableFuture<*>) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (System.nanoTime() < deadline) {
-            if (execute("SHOW TRANSACTIONS YIELD status RETURN status").any { it.startsWith("Blocked") }) return
+            if (waiter.isDone) {
+                waiter.get()
+                error("Waiter transaction completed without blocking")
+            }
+            if (execute("SHOW TRANSACTIONS YIELD status").any { it.startsWith("Blocked") }) return
             Thread.sleep(50)
         }
         error("No transaction got blocked within 10 seconds")
@@ -229,7 +251,13 @@ class Neo4jPulseIntegrationTest {
     private fun parse(body: String): List<Sample> = body.lines().mapNotNull { line ->
         SAMPLE.matchEntire(line)?.let { match ->
             val (name, labels, value) = match.destructured
-            Sample(name, LABEL.findAll(labels).associate { it.groupValues[1] to it.groupValues[2] }, value.toDouble())
+            val numericValue = when (value) {
+                "+Inf", "Inf" -> Double.POSITIVE_INFINITY
+                "-Inf" -> Double.NEGATIVE_INFINITY
+                "NaN" -> Double.NaN
+                else -> value.toDouble()
+            }
+            Sample(name, LABEL.findAll(labels).associate { it.groupValues[1] to it.groupValues[2] }, numericValue)
         }
     }
 
@@ -238,10 +266,27 @@ class Neo4jPulseIntegrationTest {
 
     private data class Sample(val name: String, val labels: Map<String, String>, val value: Double)
 
-    private companion object {
-        const val PASSWORD = "integration-test-password"
+    companion object {
+        private const val PASSWORD = "integration-test-password"
         private const val LABEL_PATTERN = """[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\]|\\[\\"n])*""""
-        val LABEL = Regex("""([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\"n])*)"""")
-        val SAMPLE = Regex("""([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{((?:$LABEL_PATTERN,?)*)\})? (-?[0-9.]+(?:E-?[0-9]+)?)""")
+        private val LABEL = Regex("""([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\"n])*)"""")
+        private val SAMPLE = Regex(
+            """([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{($LABEL_PATTERN(?:,$LABEL_PATTERN)*,?)\})? ([+-]?Inf|NaN|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"""
+        )
+        private val TYPE_HEADER = Regex("""# TYPE ([a-zA-Z_:][a-zA-Z0-9_:]*) (counter|gauge|histogram|summary|untyped)""")
+
+        private fun configuredPlugins(): Array<String> =
+            System.getProperty("neo4j.plugins", "apoc,apoc-extended")
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toTypedArray()
+
+        @Container
+        @JvmField
+        val neo4j: Neo4jContainer = Neo4jContainer(System.getProperty("neo4j.image", "neo4j:5.26-community"))
+            .withAdminPassword(PASSWORD)
+            .withPlugins(*configuredPlugins())
+            .withStartupTimeout(Duration.ofMinutes(2))
     }
 }
