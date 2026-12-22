@@ -12,9 +12,26 @@ class QueriesMetricsCollector : MetricCollector {
     override val name: String = "queries"
 
     override fun collect(session: Session, txConfig: TransactionConfig): List<MetricSample> {
-        val queriesResult = session.run("SHOW TRANSACTIONS", txConfig)
-        return convertQueriesMetricsToPrometheus(queriesResult.list())
+        val queriesResult = session.run(
+            "SHOW TRANSACTIONS YIELD database, status, elapsedTime, metaData " +
+                "RETURN database, status, elapsedTime, metaData",
+            txConfig
+        )
+        val records = queriesResult.list()
+        // Resolved by the server, so it matches the `database` column regardless of configured name casing
+        val currentDatabase = queriesResult.consume().database().name()
+        return convertQueriesMetricsToPrometheus(selectMonitoredTransactions(records, currentDatabase))
     }
+
+    /**
+     * SHOW TRANSACTIONS covers the whole instance, including the exporter's own collectors running in parallel.
+     * Keeps only other clients' transactions in the monitored database.
+     */
+    internal fun selectMonitoredTransactions(records: List<Record>, currentDatabase: String): List<Record> =
+        records.filter { record ->
+            record.get("database").asString() == currentDatabase &&
+                !ExporterTransactions.isOwn(record.get("metaData"))
+        }
 
     internal fun convertQueriesMetricsToPrometheus(records: List<Record>): List<MetricSample> {
         val metrics = mutableListOf<MetricSample>()
@@ -35,7 +52,7 @@ class QueriesMetricsCollector : MetricCollector {
             if (record.containsKey("status")) {
                 val statusValue = record.get("status")
                 if (!statusValue.isNull) {
-                    val status = statusValue.asString().trim().lowercase(Locale.ROOT)
+                    val status = normalizeStatus(statusValue.asString())
                     if (status.isNotEmpty()) {
                         statusCounts[status] = (statusCounts[status] ?: 0) + 1
                     }
@@ -78,4 +95,11 @@ class QueriesMetricsCollector : MetricCollector {
 
         return metrics
     }
+
+    /**
+     * Neo4j appends details to some statuses, e.g. "Blocked by: [neo4j-transaction-13]" or "Terminated with reason: ...".
+     * Only the leading word is kept, as transaction IDs in a label would create a new time series for each of them.
+     */
+    private fun normalizeStatus(status: String): String =
+        status.trim().substringBefore(' ').trimEnd(':').lowercase(Locale.ROOT)
 }

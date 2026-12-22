@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class CollectorsTest {
 
@@ -176,7 +177,7 @@ class CollectorsTest {
             ),
             fakeRecord(
                 mapOf(
-                    "status" to Values.value("Blocked"),
+                    "status" to Values.value("Blocked by: [neo4j-transaction-13]"),
                     "elapsedTime" to Values.isoDuration(0, 0, 4, 250_000_000)
                 )
             ),
@@ -194,6 +195,27 @@ class CollectorsTest {
         assertContains(output, """neo4j_active_queries_by_status{status="running"} 2""")
         assertContains(output, """neo4j_active_queries_by_status{status="blocked"} 1""")
         assertContains(output, "neo4j_active_queries_max_elapsed_seconds 4.25")
+    }
+
+    @Test
+    fun `QueriesMetricsCollector ignores other databases and the exporter's own transactions`() {
+        fun transaction(database: String, metaData: Map<String, Any>) = fakeRecord(
+            mapOf("database" to Values.value(database), "metaData" to Values.value(metaData))
+        )
+        val clientTransaction = transaction("neo4j", mapOf("app" to "cypher-shell"))
+        val untaggedTransaction = transaction("neo4j", emptyMap())
+        val records = listOf(
+            clientTransaction,
+            untaggedTransaction,
+            transaction("neo4j", ExporterTransactions.metadata),
+            transaction("system", emptyMap())
+        )
+
+        val selected = QueriesMetricsCollector().selectMonitoredTransactions(records, "neo4j")
+
+        assertEquals(2, selected.size)
+        assertTrue(selected[0] === clientTransaction)
+        assertTrue(selected[1] === untaggedTransaction)
     }
 
     @Test

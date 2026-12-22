@@ -19,3 +19,20 @@ jobs:
           java-version: '23'
       - name: Check
         run: ./gradlew check
+
+  integration-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        neo4j: ['4_4', '5_26']
+    steps:
+      - name: Code checkout
+        uses: actions/checkout@v5
+      - name: Set up JVM
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '23'
+      - name: Integration tests
+        run: ./gradlew integrationTestNeo4j${{ matrix.neo4j }}

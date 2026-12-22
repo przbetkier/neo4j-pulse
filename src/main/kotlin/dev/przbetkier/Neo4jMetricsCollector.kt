@@ -1,5 +1,6 @@
 package dev.przbetkier
 
+import dev.przbetkier.collectors.ExporterTransactions
 import dev.przbetkier.collectors.JvmMetricsCollector
 import dev.przbetkier.collectors.MetaStatsMetricsCollector
 import dev.przbetkier.collectors.MetricCollector
@@ -117,6 +118,7 @@ class Neo4jMetricsCollector(
 
         val txConfig = TransactionConfig.builder()
             .withTimeout(queryTimeout)
+            .withMetadata(ExporterTransactions.metadata)
             .build()
 
         val collectorResults = coroutineScope {

@@ -10,6 +10,15 @@ repositories {
     mavenCentral()
 }
 
+// Integration tests run the real exporter against real Neo4j containers (requires Docker)
+val integrationTest: SourceSet by sourceSets.creating {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+
+configurations[integrationTest.implementationConfigurationName].extendsFrom(configurations.implementation.get())
+configurations[integrationTest.runtimeOnlyConfigurationName].extendsFrom(configurations.runtimeOnly.get())
+
 dependencies {
     implementation(libs.neo4j.driver)
     implementation(libs.bundles.jackson)
@@ -18,6 +27,11 @@ dependencies {
     implementation(libs.slf4j.simple)
 
     testImplementation(kotlin("test"))
+
+    "integrationTestImplementation"(kotlin("test-junit5"))
+    "integrationTestImplementation"(libs.testcontainers.neo4j)
+    "integrationTestRuntimeOnly"(libs.junit.jupiter.engine)
+    "integrationTestRuntimeOnly"(libs.junit.platform.launcher)
 }
 
 application {
@@ -30,6 +44,35 @@ tasks.test {
 
 kotlin {
     jvmToolchain(23)
+    // Gives integration tests access to `internal` declarations, like the regular test source set
+    target.compilations.getByName("integrationTest").associateWith(target.compilations.getByName("main"))
+}
+
+// One task per supported Neo4j version, e.g. integrationTestNeo4j5_26
+// apoc.monitor.* is part of the regular APOC plugin in 4.4, but moved to APOC Extended in 5.x
+val neo4jIntegrationTests = mapOf(
+    "4.4" to """["apoc"]""",
+    "5.26" to """["apoc", "apoc-extended"]"""
+).map { (neo4jVersion, neo4jPlugins) ->
+    tasks.register<Test>("integrationTestNeo4j${neo4jVersion.replace('.', '_')}") {
+        group = "verification"
+        description = "Runs integration tests against Neo4j $neo4jVersion Community (requires Docker)."
+        testClassesDirs = integrationTest.output.classesDirs
+        classpath = integrationTest.runtimeClasspath
+        useJUnitPlatform()
+        systemProperty("neo4j.image", "neo4j:$neo4jVersion-community")
+        systemProperty("neo4j.plugins", neo4jPlugins)
+        testLogging {
+            events("passed", "failed", "skipped")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
+    }
+}
+
+tasks.register("integrationTest") {
+    group = "verification"
+    description = "Runs integration tests against all supported Neo4j versions (requires Docker)."
+    dependsOn(neo4jIntegrationTests)
 }
 
 tasks.withType<Jar> {
